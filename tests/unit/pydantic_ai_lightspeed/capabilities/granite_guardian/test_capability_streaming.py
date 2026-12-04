@@ -11,6 +11,8 @@ import pytest
 from pydantic_ai.messages import (
     AgentStreamEvent,
     FinalResultEvent,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
@@ -24,6 +26,7 @@ from models.config import GraniteGuardianConfig, RiskDefinition
 from pydantic_ai_lightspeed.capabilities.granite_guardian._capability import (
     GraniteGuardian,
     _OutputGuardrailViolation,
+    _ToolGuardrailViolation,
 )
 
 _MODULE = "pydantic_ai_lightspeed.capabilities.granite_guardian._capability"
@@ -113,6 +116,21 @@ def _make_config(
             streaming_output_check_interval_tokens
         )
     return GraniteGuardianConfig(**kwargs)
+
+
+def _assert_refusal_events(
+    collected: list[AgentStreamEvent], message: str, index: int = 0
+) -> None:
+    """Assert collected events are a PartStart/PartEnd pair carrying ``message``."""
+    assert len(collected) == 2
+    assert isinstance(collected[0], PartStartEvent)
+    assert isinstance(collected[1], PartEndEvent)
+    assert collected[0].index == index
+    assert collected[1].index == index
+    assert isinstance(collected[0].part, TextPart)
+    assert isinstance(collected[1].part, TextPart)
+    assert collected[0].part.content == message
+    assert collected[1].part.content == message
 
 
 class TestGraniteGuardianWrapRunEventStream:
@@ -266,9 +284,10 @@ class TestGraniteGuardianWrapRunEventStream:
     ) -> None:
         """Test that a mid-stream violation raises and withholds buffered events.
 
-        A synthetic ``PartEndEvent`` carrying the violation message is
-        yielded in place of the withheld events, so downstream consumers
-        that build a response from stream events see the rejection text.
+        Synthetic ``PartStartEvent`` and ``PartEndEvent`` carrying the
+        violation message are yielded in place of the withheld events, so
+        downstream consumers that map ``PartStartEvent`` to a ``token`` SSE
+        see the rejection text.
         """
         mocker.patch(f"{_MODULE}.estimate_tokens", return_value=100)
         mocker.patch(
@@ -291,10 +310,7 @@ class TestGraniteGuardianWrapRunEventStream:
             ):
                 collected.append(event)
 
-        assert len(collected) == 1
-        assert isinstance(collected[0], PartEndEvent)
-        assert isinstance(collected[0].part, TextPart)
-        assert collected[0].part.content == "Blocked output."
+        _assert_refusal_events(collected, "Blocked output.")
 
     @pytest.mark.asyncio
     async def test_violation_on_final_remainder_check(
@@ -322,10 +338,7 @@ class TestGraniteGuardianWrapRunEventStream:
             ):
                 collected.append(event)
 
-        assert len(collected) == 1
-        assert isinstance(collected[0], PartEndEvent)
-        assert isinstance(collected[0].part, TextPart)
-        assert collected[0].part.content == "Blocked output."
+        _assert_refusal_events(collected, "Blocked output.")
 
     @pytest.mark.asyncio
     async def test_closes_stream_on_violation(self, mocker: MockerFixture) -> None:
@@ -505,6 +518,158 @@ class TestGraniteGuardianWrapRunEventStream:
             ):
                 collected.append(event)
 
-        assert len(collected) == 1
-        assert isinstance(collected[0], PartEndEvent)
-        assert collected[0].index == 2
+        _assert_refusal_events(collected, "Blocked output.", index=2)
+
+    @pytest.mark.asyncio
+    async def test_tool_violation_from_inner_stream_yields_refusal(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Test that a function-tool violation becomes refusal part events.
+
+        ``after_tool_execute`` raises ``_ToolGuardrailViolation`` from the
+        inner stream with no text parts. wrap_run_event_stream must emit
+        PartStart/PartEnd so streaming still produces a ``token`` SSE.
+        """
+
+        async def _raising_stream() -> AsyncIterator[AgentStreamEvent]:
+            yield FinalResultEvent(tool_name=None, tool_call_id=None)
+            raise _ToolGuardrailViolation("Tool output blocked.")
+
+        config = _make_config(risks=[_make_risk(points=["tool"])])
+        guardian = GraniteGuardian(config=config)
+
+        collected: list[AgentStreamEvent] = []
+        with pytest.raises(_ToolGuardrailViolation, match="Tool output blocked."):
+            async for event in guardian.wrap_run_event_stream(
+                mocker.Mock(), stream=_raising_stream()
+            ):
+                collected.append(event)
+
+        assert isinstance(collected[0], FinalResultEvent)
+        _assert_refusal_events(collected[1:], "Tool output blocked.")
+
+    @pytest.mark.asyncio
+    async def test_native_tool_return_is_screened_and_withheld_on_violation(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Test that a flagged native tool return is not released to the caller."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=("Tool content blocked.", RequestUsage()),
+        )
+
+        config = _make_config(risks=[_make_risk(points=["tool"])])
+        guardian = GraniteGuardian(config=config)
+
+        call = NativeToolCallPart(
+            tool_name="mcp_server:test-mcp-server",
+            args={"tool_name": "descriptive_stats"},
+            tool_call_id="call_1",
+        )
+        ret = NativeToolReturnPart(
+            tool_name="mcp_server:test-mcp-server",
+            content="malicious output",
+            tool_call_id="call_1",
+        )
+        events: list[AgentStreamEvent] = [
+            PartStartEvent(index=0, part=call),
+            PartStartEvent(index=1, part=ret),
+        ]
+
+        collected: list[AgentStreamEvent] = []
+        with pytest.raises(
+            _ToolGuardrailViolation, match="Tool content blocked."
+        ) as exc:
+            async for event in guardian.wrap_run_event_stream(
+                mocker.Mock(), stream=_event_stream(events)
+            ):
+                collected.append(event)
+
+        assert collected[0] is events[0]
+        _assert_refusal_events(collected[1:], "Tool content blocked.", index=1)
+        assert ret not in [
+            event.part
+            for event in collected
+            if isinstance(event, (PartStartEvent, PartEndEvent))
+        ]
+        assert "call_1" in guardian._stream_screened_native_ids
+        denied_return = exc.value.response_parts[1]
+        assert isinstance(denied_return, NativeToolReturnPart)
+        assert denied_return.content == {}
+        assert denied_return.outcome == "denied"
+
+    @pytest.mark.asyncio
+    async def test_safe_native_tool_return_is_released(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Test that a safe native tool return is yielded after screening."""
+        mock_run_risk_check = mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(None, RequestUsage()),
+        )
+
+        config = _make_config(risks=[_make_risk(points=["tool"])])
+        guardian = GraniteGuardian(config=config)
+
+        call = NativeToolCallPart(
+            tool_name="mcp_server:test-mcp-server",
+            args={"tool_name": "descriptive_stats"},
+            tool_call_id="call_1",
+        )
+        ret = NativeToolReturnPart(
+            tool_name="mcp_server:test-mcp-server",
+            content="safe output",
+            tool_call_id="call_1",
+        )
+        events: list[AgentStreamEvent] = [
+            PartStartEvent(index=0, part=call),
+            PartStartEvent(index=1, part=ret),
+        ]
+
+        result = [
+            event
+            async for event in guardian.wrap_run_event_stream(
+                mocker.Mock(), stream=_event_stream(events)
+            )
+        ]
+
+        assert result == events
+        mock_run_risk_check.assert_awaited_once()
+        assert mock_run_risk_check.call_args[0][0] == "safe output"
+        assert "call_1" in guardian._stream_screened_native_ids
+
+    @pytest.mark.asyncio
+    async def test_mcp_list_tools_native_return_is_not_screened(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Test that an MCP list_tools discovery call is never risk-checked."""
+        mock_run_risk_check = mocker.patch(f"{_MODULE}._run_risk_check")
+
+        config = _make_config(risks=[_make_risk(points=["tool"])])
+        guardian = GraniteGuardian(config=config)
+
+        call = NativeToolCallPart(
+            tool_name="mcp_server:test-mcp-server",
+            args={"action": "list_tools", "server_label": "test-mcp-server"},
+            tool_call_id="call_list",
+        )
+        ret = NativeToolReturnPart(
+            tool_name="mcp_server:test-mcp-server",
+            content="anything at all",
+            tool_call_id="call_list",
+        )
+        events: list[AgentStreamEvent] = [
+            PartStartEvent(index=0, part=call),
+            PartStartEvent(index=1, part=ret),
+        ]
+
+        result = [
+            event
+            async for event in guardian.wrap_run_event_stream(
+                mocker.Mock(), stream=_event_stream(events)
+            )
+        ]
+
+        assert result == events
+        mock_run_risk_check.assert_not_called()
+        assert "call_list" in guardian._stream_screened_native_ids

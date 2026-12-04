@@ -447,3 +447,29 @@ class TestGraniteGuardianAfterModelRequest:
 
         mock_run_risk_check.assert_awaited_once()
         assert mock_run_risk_check.call_args[0][0] == '{"output": 1}'
+
+    @pytest.mark.asyncio
+    async def test_skips_pairs_already_screened_on_the_stream(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+    ) -> None:
+        """Test that native results screened in wrap_run_event_stream are not re-checked.
+
+        wrap_run_event_stream records each screened tool_call_id so this hook
+        does not double-call Guardian on the same result after the stream
+        completes.
+        """
+        mock_run_risk_check = mocker.patch(f"{_MODULE}._run_risk_check")
+
+        config = _make_config(risks=[_make_risk(points=["tool"])])
+        guardian = GraniteGuardian(config=config)
+        guardian._stream_screened_native_ids.add("call_1")
+        response = _response_with_native_tool_call()
+        result = await guardian.after_model_request(
+            mock_ctx, request_context=mock_request_context, response=response
+        )
+
+        assert result is response
+        mock_run_risk_check.assert_not_called()

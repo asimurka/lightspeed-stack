@@ -1,7 +1,7 @@
 """Granite Guardian safety capability for input/output guardrail moderation."""
 
 import asyncio
-from collections.abc import AsyncIterable, Sequence
+from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Optional
 from uuid import uuid4
@@ -11,9 +11,13 @@ from openai import AsyncOpenAI
 from pydantic import StrictBool
 from pydantic_ai import AgentRunResult, RunContext
 from pydantic_ai._agent_graph import GraphAgentState
-from pydantic_ai.capabilities import ValidatedToolArgs, WrapRunHandler
+from pydantic_ai.capabilities import (
+    ValidatedToolArgs,
+    WrapModelRequestHandler,
+    WrapRunHandler,
+)
 from pydantic_ai.direct import model_request
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import SkipModelRequest, UnexpectedModelBehavior
 from pydantic_ai.messages import (
     AgentStreamEvent,
     ModelRequest,
@@ -116,12 +120,87 @@ class _ToolGuardrailViolation(Exception):
         self.request_parts: tuple[ModelRequestPart, ...] = tuple(request_parts)
 
 
-async def _drain_remaining(stream: AsyncIterable[AgentStreamEvent]) -> None:
-    """Exhaust an agent stream without yielding or acting on its events.
+def _response_part(event: AgentStreamEvent) -> Optional[ModelResponsePart]:
+    """Return the model-response part carried by a start or end event, if any."""
+    if isinstance(event, (PartStartEvent, PartEndEvent)):
+        return event.part
+    return None
 
-    Called after an OUTPUT-point violation is detected, before the
-    violation is raised to the caller, so the underlying provider call
-    still runs to natural completion instead of being torn down
+
+def _refusal_part_events(
+    index: int, message: str
+) -> tuple[PartStartEvent, PartEndEvent]:
+    """Build the stream events LCS maps to a ``token`` SSE for a refusal.
+
+    ``PartStartEvent`` is what ``dispatch_stream_event`` turns into a ``token``
+    payload; ``PartEndEvent`` still updates ``llm_response`` for persistence.
+
+    Parameters:
+        index: Part index the refusal should be attributed to.
+        message: The refusal text.
+
+    Returns:
+        A start event followed by an end event, both carrying ``message``.
+
+    """
+    part = TextPart(message)
+    return (
+        PartStartEvent(index=index, part=part),
+        PartEndEvent(index=index, part=part),
+    )
+
+
+class _NativePairCollector:
+    """Accumulate native tool call/return pairs as they appear in a stream."""
+
+    def __init__(self) -> None:
+        """Initialize empty call and pair collections."""
+        self.calls: dict[str, NativeToolCallPart] = {}
+        self.pairs: list[tuple[NativeToolCallPart, NativeToolReturnPart]] = []
+        self._seen_return_ids: set[str] = set()
+
+    def observe(
+        self, event: AgentStreamEvent
+    ) -> Optional[tuple[NativeToolCallPart, NativeToolReturnPart]]:
+        """Record a native call or return from ``event``.
+
+        A pair is reported only the first time its return part is seen, so a
+        matching ``PartStartEvent`` and ``PartEndEvent`` do not double-count.
+
+        Parameters:
+            event: A single event from the agent stream.
+
+        Returns:
+            The newly completed call/return pair, or None.
+
+        """
+        part = _response_part(event)
+        if isinstance(part, NativeToolCallPart):
+            self.calls[part.tool_call_id] = part
+            return None
+        if not isinstance(part, NativeToolReturnPart):
+            return None
+        if part.tool_call_id in self._seen_return_ids:
+            return None
+        call = self.calls.get(part.tool_call_id)
+        if call is None:
+            return None
+        self._seen_return_ids.add(part.tool_call_id)
+        pair = (call, part)
+        self.pairs.append(pair)
+        return pair
+
+
+async def _drain_remaining(
+    stream: AsyncIterable[AgentStreamEvent],
+    *,
+    on_event: Optional[Callable[[AgentStreamEvent], Any]] = None,
+) -> None:
+    """Exhaust an agent stream without yielding its events to the caller.
+
+    Called after an OUTPUT-point (or in-stream native TOOL-point) violation
+    is detected, before the violation is raised, so the underlying provider
+    call still runs to natural completion instead of being torn down
     mid-generation.
 
     Cutting the stream immediately on violation (the previous behavior)
@@ -134,11 +213,15 @@ async def _drain_remaining(stream: AsyncIterable[AgentStreamEvent]) -> None:
 
     Parameters:
         stream: The stream to exhaust.
+        on_event: Optional callback invoked with each drained event, used
+            to keep collecting native tool pairs so later results in the
+            same response can be denied alongside the violating one.
 
     """
     try:
-        async for _ in stream:
-            pass
+        async for event in stream:
+            if on_event is not None:
+                on_event(event)
     except Exception:  # pylint: disable=broad-except
         # Best-effort: a failure while draining (e.g. the connection dropping)
         # must not mask the guardrail violation that's about to be raised.
@@ -343,8 +426,13 @@ class GraniteGuardian(AbstractSafetyCapability):
     Uses Granite Guardian's logprob-based scoring to evaluate text against
     configured risk categories. When used as a pydantic-ai capability:
 
-    - ``wrap_run`` applies INPUT-point risks to the user prompt before the
-      real run starts.
+    - ``wrap_model_request`` applies INPUT-point risks to the user prompt on
+      the first model step. A violation raises ``SkipModelRequest`` with the
+      refusal so pydantic-ai replays part events (and streaming still emits
+      a ``token``) without calling the main model. Later steps (tool loops)
+      skip the input check.
+    - ``wrap_run`` catches OUTPUT- and TOOL-point violations raised during
+      the run and turns them into the same kind of rejection result.
     - ``wrap_run_event_stream`` applies OUTPUT-point risks to the generated
       response, checking each newly generated chunk roughly every
       ``config.streaming_output_check_interval_tokens`` tokens (plus a final
@@ -356,9 +444,15 @@ class GraniteGuardian(AbstractSafetyCapability):
       currently configured risk categories require cross-chunk context; if
       one ever does, that risk should carry its own overlap/context handling
       rather than reintroducing full-history re-checks for every risk.
+      Native TOOL-point results streamed as ``NativeToolReturnPart`` events
+      are screened here as well, and a function-tool ``_ToolGuardrailViolation``
+      from the inner stream is turned into refusal part events before it
+      propagates to ``wrap_run``.
     - ``after_tool_execute`` applies TOOL-point risks to each tool call's
       result once it's returned, screening content coming back from tools
       (e.g. MCP servers) before it can flow into the model's context.
+    - ``after_model_request`` screens native tool results that were not
+      already evaluated on the stream.
 
     Any of these checks short-circuits the run with the same kind of
     rejection result. The ``run`` method provides a standalone shield
@@ -375,6 +469,11 @@ class GraniteGuardian(AbstractSafetyCapability):
     config: GraniteGuardianConfig
     run_moderation_guardrail_point: Literal["input", "output", "tool"] = "input"
     _model: Model = field(init=False)
+    # Native tool_call_ids already screened in wrap_run_event_stream, so
+    # after_model_request does not re-check them on the same request.
+    _stream_screened_native_ids: set[str] = field(
+        init=False, default_factory=set, repr=False
+    )
     # GraniteGuardian is re-instantiated on every request (see build_agent),
     # but its config objects are created once at startup and live for the
     # process's lifetime. This cache lets repeated instantiations for the
@@ -416,39 +515,24 @@ class GraniteGuardian(AbstractSafetyCapability):
     async def wrap_run(
         self, ctx: RunContext, *, handler: WrapRunHandler
     ) -> AgentRunResult:
-        """Apply input guardrails before the agent run.
+        """Catch output and tool guardrail violations from the agent run.
 
-        Evaluates the user prompt against all INPUT-point risks. If any risk
-        is violated, the run is short-circuited with a rejection message.
-        Otherwise, the handler is called to proceed with the real run, which
-        applies OUTPUT-point risks incrementally via ``wrap_run_event_stream``
-        and TOOL-point risks to each tool result via ``after_tool_execute``.
-        A violation surfaced by either is caught here and turned into the
-        same kind of rejection.
+        INPUT-point risks are applied in ``wrap_model_request`` so a block
+        can raise ``SkipModelRequest`` and still produce stream part events.
+        This hook runs the real run and turns OUTPUT- or TOOL-point
+        violations into the same kind of rejection result, replacing the
+        already-persisted assistant turn.
 
         Parameters:
             ctx: The run context containing the user prompt and usage tracker.
-            handler: The handler to call if the input passes all guardrails.
+            handler: The handler that executes the agent run.
 
         Returns:
             The agent run result, either a rejection or the handler's result.
 
         """
-        user_prompt = message_to_str(ctx.prompt)
-
-        input_guardrails = _filter_guardrails(self.config.risks, "input")
-        batch_size = _get_batch_size(self.config.parallel, len(input_guardrails))
-        # TODO: We need to consider how we want to reveal the token usage for Granite Guardian,  # pylint: disable=fixme
-        # since combining the token usage with the main inference model is not a right thing to do.
-        violation_message, _ = await _run_risk_check(
-            user_prompt, self._model, input_guardrails, batch_size
-        )
-
-        if violation_message is not None:
-            return await self._reject(ctx, violation_message, real_turn_persisted=False)
-
         try:
-            return await handler()  # proceed with the real run
+            return await handler()
         except (_OutputGuardrailViolation, _ToolGuardrailViolation) as exc:
             return await self._reject(
                 ctx,
@@ -456,6 +540,78 @@ class GraniteGuardian(AbstractSafetyCapability):
                 real_turn_persisted=True,
                 response_parts=getattr(exc, "response_parts", ()),
                 request_parts=getattr(exc, "request_parts", ()),
+            )
+
+    async def wrap_model_request(
+        self,
+        ctx: RunContext,
+        *,
+        request_context: ModelRequestContext,
+        handler: WrapModelRequestHandler,
+    ) -> ModelResponse:
+        """Apply INPUT-point risks before the main model request.
+
+        On the first model step, the user prompt is scored against every
+        INPUT-point risk. Allowed prompts call ``handler`` so the main model
+        runs. Rejected prompts persist the turn and raise
+        ``SkipModelRequest`` with the violation message, which pydantic-ai
+        replays as stream part events without calling the main model.
+
+        Later model steps (tool loops) skip the input check.
+
+        Parameters:
+            ctx: The run context containing the user prompt and usage tracker.
+            request_context: Prepared main-model request context.
+            handler: The handler that invokes the main model.
+
+        Returns:
+            The main model response, or the refusal when the prompt is
+            blocked (via ``SkipModelRequest``).
+
+        Raises:
+            SkipModelRequest: When an INPUT-point risk is violated. The
+                exception carries the refusal ``ModelResponse``.
+
+        """
+        if ctx.run_step != 1:
+            return await handler(request_context)
+
+        input_guardrails = _filter_guardrails(self.config.risks, "input")
+        if not input_guardrails:
+            return await handler(request_context)
+
+        # TODO: We need to consider how we want to reveal the token usage for Granite Guardian,  # pylint: disable=fixme
+        # since combining the token usage with the main inference model is not a right thing to do.
+        batch_size = _get_batch_size(self.config.parallel, len(input_guardrails))
+        violation_message, _ = await _run_risk_check(
+            message_to_str(ctx.prompt), self._model, input_guardrails, batch_size
+        )
+
+        if violation_message is None:
+            return await handler(request_context)
+
+        await self._persist_input_rejection(ctx, violation_message)
+        raise SkipModelRequest(
+            ModelResponse([TextPart(violation_message)], finish_reason="stop")
+        )
+
+    async def _persist_input_rejection(
+        self, ctx: RunContext, violation_message: str
+    ) -> None:
+        """Append the blocked user prompt and refusal to the conversation."""
+        user_prompt = message_to_str(ctx.prompt)
+        conversation_id = extract_conversation_id(ctx.model)
+        if conversation_id is not None:
+            await append_turn_to_conversation(
+                AsyncOgxClientHolder().get_client(),
+                conversation_id,
+                user_prompt,
+                violation_message,
+            )
+        else:
+            logger.warning(
+                "Unable to determine conversation ID from model settings; "
+                "skipping v1/conversation persistence for rejected question."
             )
 
     async def _reject(
@@ -469,10 +625,11 @@ class GraniteGuardian(AbstractSafetyCapability):
     ) -> AgentRunResult:
         """Short-circuit the run with a rejection message and persist it.
 
-        Shared by the input-guardrail check in ``wrap_run`` and the
-        output-guardrail check in ``wrap_run_event_stream`` (surfaced via
-        ``_OutputGuardrailViolation``): both replace the turn with a single
-        rejection message rather than exposing any content flagged as unsafe.
+        Shared by OUTPUT-point checks in ``wrap_run_event_stream`` (surfaced
+        via ``_OutputGuardrailViolation``) and TOOL-point checks (surfaced
+        via ``_ToolGuardrailViolation``): both replace the turn with a
+        single rejection message rather than exposing any content flagged
+        as unsafe. INPUT-point blocks use ``SkipModelRequest`` instead.
 
         Parameters:
             ctx: The run context containing the user prompt and usage tracker.
@@ -485,12 +642,11 @@ class GraniteGuardian(AbstractSafetyCapability):
                 It's also the case for TOOL-point violations: the model
                 response requesting the tool call has already completed (and
                 been recorded by OGX) by the time the tool's result is
-                screened. INPUT-point violations short-circuit before any
-                model call is made, so no turn exists yet.
+                screened.
             response_parts: Tool call activity (e.g. a ``ToolCallPart``, or a
                 native tool's call/return pair) to preserve in the
                 rejection's ``ModelResponse``, from a ``_ToolGuardrailViolation``.
-                Empty for INPUT- and OUTPUT-point violations.
+                Empty for OUTPUT-point violations.
             request_parts: A client function tool's ``ToolReturnPart`` to
                 preserve in a ``ModelRequest`` between the tool call and the
                 rejection message, from a ``_ToolGuardrailViolation``. Empty
@@ -542,13 +698,13 @@ class GraniteGuardian(AbstractSafetyCapability):
 
         return AgentRunResult(output=violation_message, _state=state)
 
-    async def wrap_run_event_stream(
+    async def wrap_run_event_stream(  # pylint: disable=too-many-statements,too-many-branches,too-many-locals
         self,
         ctx: RunContext,
         *,
         stream: AsyncIterable[AgentStreamEvent],
     ) -> AsyncIterable[AgentStreamEvent]:
-        """Screen streamed output against OUTPUT-point risks as it's generated.
+        """Screen streamed output and native tool results as they are generated.
 
         Text is buffered until ``config.streaming_output_check_interval_tokens``
         tokens accumulate, then that chunk (not the whole response so far) is
@@ -569,12 +725,19 @@ class GraniteGuardian(AbstractSafetyCapability):
         (not by re-tokenizing the whole pending chunk on every event), so
         checking-interval bookkeeping also stays linear.
 
-        On a mid-stream violation, the remainder of ``stream`` is drained
-        (see ``_drain_remaining``) before the violation is raised, so the
-        underlying provider call reaches natural completion -- giving
-        accurate usage totals and letting OGX's own turn-persistence
-        complete -- rather than being cut off mid-generation. Only the
-        *content* is withheld from the caller.
+        Native ``NativeToolReturnPart`` events are screened against TOOL-point
+        risks before they are released, so flagged tool content is never
+        forwarded as a stream event. A ``_ToolGuardrailViolation`` raised
+        from the inner stream (function tools via ``after_tool_execute``)
+        is turned into refusal part events here before it reaches
+        ``wrap_run``.
+
+        On a mid-stream OUTPUT or native-TOOL violation, the remainder of
+        ``stream`` is drained (see ``_drain_remaining``) before the
+        violation is raised, so the underlying provider call reaches
+        natural completion -- giving accurate usage totals and letting
+        OGX's own turn-persistence complete -- rather than being cut off
+        mid-generation. Only the *content* is withheld from the caller.
 
         Parameters:
             ctx: The run context for the current agent run (unused).
@@ -582,20 +745,27 @@ class GraniteGuardian(AbstractSafetyCapability):
 
         Yields:
             Events from ``stream`` once their text has cleared guardrails. A
-            synthetic ``PartEndEvent`` carrying the violation message is
-            yielded immediately before raising, so callers that build up a
-            response from stream events (e.g. conversation persistence) see
-            the rejection text instead of an empty response.
+            synthetic ``PartStartEvent`` and ``PartEndEvent`` carrying the
+            violation message are yielded immediately before raising, so
+            streaming callers that map ``PartStartEvent`` to a ``token``
+            SSE see the refusal text.
 
         Raises:
             _OutputGuardrailViolation: When an OUTPUT-point risk is violated.
+            _ToolGuardrailViolation: When a TOOL-point risk is violated.
 
         """
         _ = ctx
         output_guardrails = _filter_guardrails(self.config.risks, "output")
-        batch_size = (
+        tool_guardrails = _filter_guardrails(self.config.risks, "tool")
+        output_batch_size = (
             _get_batch_size(self.config.parallel, len(output_guardrails))
             if output_guardrails
+            else 1
+        )
+        tool_batch_size = (
+            _get_batch_size(self.config.parallel, len(tool_guardrails))
+            if tool_guardrails
             else 1
         )
         interval = self.config.streaming_output_check_interval_tokens
@@ -604,14 +774,25 @@ class GraniteGuardian(AbstractSafetyCapability):
         pending_fragments: list[str] = []
         pending_tokens = 0
         # Tracks the index of the currently open text part, so a synthetic
-        # PartEndEvent reports a violation against the part it actually
+        # refusal event reports a violation against the part it actually
         # belongs to instead of always assuming index 0.
         part_index = 0
+        native_collector = _NativePairCollector()
 
         try:
             async for event in stream:
                 if isinstance(event, PartStartEvent):
                     part_index = event.index
+
+                new_pair = native_collector.observe(event)
+                if new_pair is not None and tool_guardrails:
+                    await self._raise_if_native_pair_violates(
+                        new_pair,
+                        native_collector,
+                        tool_guardrails,
+                        tool_batch_size,
+                        stream,
+                    )
 
                 if not output_guardrails:
                     yield event
@@ -632,12 +813,16 @@ class GraniteGuardian(AbstractSafetyCapability):
                 if pending_tokens >= interval:
                     pending_text = "".join(pending_fragments)
                     violation_message, _ = await _run_risk_check(
-                        pending_text, self._model, output_guardrails, batch_size
+                        pending_text,
+                        self._model,
+                        output_guardrails,
+                        output_batch_size,
                     )
                     if violation_message is not None:
-                        yield PartEndEvent(
-                            index=part_index, part=TextPart(violation_message)
-                        )
+                        for refusal_event in _refusal_part_events(
+                            part_index, violation_message
+                        ):
+                            yield refusal_event
                         # Let the underlying provider call finish instead of
                         # tearing it down mid-generation (see
                         # _drain_remaining).
@@ -653,18 +838,64 @@ class GraniteGuardian(AbstractSafetyCapability):
             if output_guardrails and pending_fragments:
                 pending_text = "".join(pending_fragments)
                 violation_message, _ = await _run_risk_check(
-                    pending_text, self._model, output_guardrails, batch_size
+                    pending_text, self._model, output_guardrails, output_batch_size
                 )
                 if violation_message is not None:
-                    yield PartEndEvent(
-                        index=part_index, part=TextPart(violation_message)
-                    )
+                    for refusal_event in _refusal_part_events(
+                        part_index, violation_message
+                    ):
+                        yield refusal_event
                     raise _OutputGuardrailViolation(violation_message)
 
             for pending_event in pending_events:
                 yield pending_event
+        except _ToolGuardrailViolation as exc:
+            for refusal_event in _refusal_part_events(part_index, str(exc)):
+                yield refusal_event
+            raise
         finally:
             await aclose_if_supported(stream)
+
+    async def _raise_if_native_pair_violates(  # pylint: disable=too-many-arguments
+        self,
+        pair: tuple[NativeToolCallPart, NativeToolReturnPart],
+        collector: _NativePairCollector,
+        tool_guardrails: list[Guardrail],
+        batch_size: int,
+        stream: AsyncIterable[AgentStreamEvent],
+    ) -> None:
+        """Screen one streamed native tool result and abort the run on a violation.
+
+        Parameters:
+            pair: The native call/return pair just completed on the stream.
+            collector: Accumulator of every native pair seen so far, including
+                later pairs collected while draining after a violation.
+            tool_guardrails: Enabled TOOL-point guardrails.
+            batch_size: Parallelism for the risk check.
+            stream: The live event stream, drained on a violation.
+
+        Raises:
+            _ToolGuardrailViolation: When the pair's result violates a risk.
+
+        """
+        call_part, return_part = pair
+        self._stream_screened_native_ids.add(call_part.tool_call_id)
+        if _is_mcp_list_tools_call(call_part):
+            return
+
+        result_text = tool_result_to_str(return_part.content)
+        violation_message, _ = await _run_risk_check(
+            result_text, self._model, tool_guardrails, batch_size
+        )
+        if violation_message is None:
+            return
+
+        violating_index = len(collector.pairs) - 1
+        await _drain_remaining(stream, on_event=collector.observe)
+        raise _ToolGuardrailViolation(
+            violation_message,
+            response_parts=_deny_native_results_from(collector.pairs, violating_index),
+        )
 
     async def after_tool_execute(
         self,
@@ -795,6 +1026,8 @@ class GraniteGuardian(AbstractSafetyCapability):
 
         batch_size = _get_batch_size(self.config.parallel, len(tool_guardrails))
         for violating_index, (call_part, return_part) in enumerate(native_pairs):
+            if call_part.tool_call_id in self._stream_screened_native_ids:
+                continue
             if _is_mcp_list_tools_call(call_part):
                 continue
             result_text = tool_result_to_str(return_part.content)

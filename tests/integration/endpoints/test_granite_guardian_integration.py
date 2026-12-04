@@ -3,8 +3,8 @@
 Tests exercise the shield moderation pipeline with a real
 ``run_shield_moderation_v2`` / ``build_shield`` → ``GraniteGuardian.run()``
 path for ``/responses`` and ``/rlsapi``, and the pydantic-ai capability
-path via ``build_agent`` → ``GraniteGuardian.wrap_run()`` for ``/query``
-and ``/streaming_query``.
+path via ``build_agent`` → ``GraniteGuardian.wrap_model_request()`` /
+``wrap_run()`` for ``/query`` and ``/streaming_query``.
 
 The Guardian's LLM call (``model_request``) is mocked so no real
 inference server is needed.
@@ -624,7 +624,7 @@ def _mock_guardian_for_capability(mocker: MockerFixture) -> Any:
     """Mock all Guardian external dependencies for the capability path.
 
     Includes AsyncOgxClientHolder in the Guardian module so
-    ``wrap_run`` can call ``append_turn_to_conversation``.
+    ``wrap_model_request`` can call ``append_turn_to_conversation``.
 
     Returns:
         The mock OGX client used by the Guardian capability.

@@ -8,8 +8,12 @@ from typing import Literal
 
 import pytest
 from pydantic_ai import AgentRunResult, RunContext
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-from pydantic_ai.messages import ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    SkipModelRequest,
+    UnexpectedModelBehavior,
+)
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage, RunUsage
@@ -417,18 +421,16 @@ class TestGraniteGuardianWrapRun:
         return handler
 
     @pytest.mark.asyncio
-    async def test_safe_input_calls_handler(
+    async def test_calls_handler(
         self,
-        mocker: MockerFixture,
         mock_ctx: RunContext,
         mock_handler: MockType,
     ) -> None:
-        """Test that a safe input proceeds to the handler."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage(input_tokens=5, output_tokens=1)),
-        )
+        """Test that wrap_run proceeds to the handler.
 
+        Input screening lives in wrap_model_request; wrap_run only recovers
+        from output/tool violations raised during the run.
+        """
         config = _make_config()
         guardian = GraniteGuardian(config=config)
         result = await guardian.wrap_run(mock_ctx, handler=mock_handler)
@@ -437,182 +439,26 @@ class TestGraniteGuardianWrapRun:
         assert result == mock_handler.return_value
 
     @pytest.mark.asyncio
-    async def test_violation_short_circuits(
+    async def test_success_does_not_persist_turn(
         self,
-        mocker: MockerFixture,
-        mock_ctx: RunContext,
-        mock_handler: MockType,
-    ) -> None:
-        """Test that a violation short-circuits without calling the handler."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(
-                "Content blocked.",
-                RequestUsage(input_tokens=5, output_tokens=1),
-            ),
-        )
-
-        config = _make_config()
-        guardian = GraniteGuardian(config=config)
-        result = await guardian.wrap_run(mock_ctx, handler=mock_handler)
-
-        mock_handler.assert_not_awaited()
-        assert isinstance(result, AgentRunResult)
-        assert result.output == "Content blocked."
-
-    @pytest.mark.asyncio
-    async def test_violation_persists_turn_to_conversation(
-        self,
-        mocker: MockerFixture,
         mock_ctx: RunContext,
         mock_handler: MockType,
         mock_append_turn: MockType,
     ) -> None:
-        """Test that a violation appends the turn to the conversation."""
-        mock_client = mocker.Mock()
-        mocker.patch(
-            f"{_MODULE}.AsyncOgxClientHolder"
-        ).return_value.get_client.return_value = mock_client
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(
-                "Content blocked.",
-                RequestUsage(input_tokens=5, output_tokens=1),
-            ),
-        )
-
-        config = _make_config()
-        guardian = GraniteGuardian(config=config)
-        await guardian.wrap_run(mock_ctx, handler=mock_handler)
-
-        mock_append_turn.assert_awaited_once_with(
-            mock_client,
-            "conv_test",
-            "How do I create a pod?",
-            "Content blocked.",
-        )
-
-    @pytest.mark.asyncio
-    async def test_violation_skips_persistence_when_no_conversation_id(
-        self,
-        mocker: MockerFixture,
-        mock_ctx: RunContext,
-        mock_handler: MockType,
-        mock_append_turn: MockType,
-    ) -> None:
-        """Test that persistence is skipped without a conversation ID."""
-        mock_ctx.model = TestModel(settings={})
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(
-                "Content blocked.",
-                RequestUsage(input_tokens=5, output_tokens=1),
-            ),
-        )
-
-        config = _make_config()
-        guardian = GraniteGuardian(config=config)
-        result = await guardian.wrap_run(mock_ctx, handler=mock_handler)
-
-        mock_append_turn.assert_not_awaited()
-        assert result.output == "Content blocked."
-
-    @pytest.mark.asyncio
-    async def test_safe_input_does_not_persist_turn(
-        self,
-        mocker: MockerFixture,
-        mock_ctx: RunContext,
-        mock_handler: MockType,
-        mock_append_turn: MockType,
-    ) -> None:
-        """Test that a safe input does not touch the conversation."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage()),
-        )
-
+        """Test that a successful run does not touch the conversation."""
         config = _make_config()
         guardian = GraniteGuardian(config=config)
         await guardian.wrap_run(mock_ctx, handler=mock_handler)
 
         mock_append_turn.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_usage_is_not_accumulated(
-        self,
-        mocker: MockerFixture,
-        mock_ctx: RunContext,
-        mock_handler: MockType,
-    ) -> None:
-        """Test that guardian token usage is not added to the run context."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage(input_tokens=20, output_tokens=5)),
-        )
-
-        config = _make_config()
-        guardian = GraniteGuardian(config=config)
-        await guardian.wrap_run(mock_ctx, handler=mock_handler)
-
-        assert mock_ctx.usage.input_tokens == 0
-        assert mock_ctx.usage.output_tokens == 0
-
-    @pytest.mark.asyncio
-    async def test_risk_check_failure_propagates(
-        self,
-        mocker: MockerFixture,
-        mock_ctx: RunContext,
-        mock_handler: MockType,
-    ) -> None:
-        """Test that wrap_run does not swallow errors from the Guardian endpoint."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            side_effect=UnexpectedModelBehavior(
-                "No provider_details provided from granite guardian's response"
-            ),
-        )
-
-        config = _make_config()
-        guardian = GraniteGuardian(config=config)
-
-        with pytest.raises(UnexpectedModelBehavior, match="No provider_details"):
-            await guardian.wrap_run(mock_ctx, handler=mock_handler)
-
-        mock_handler.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_guardian_unreachable_propagates(
-        self,
-        mocker: MockerFixture,
-        mock_ctx: RunContext,
-        mock_handler: MockType,
-    ) -> None:
-        """Test that wrap_run does not swallow connection errors from the Guardian endpoint."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            side_effect=ModelAPIError("test", "Connection refused"),
-        )
-
-        config = _make_config()
-        guardian = GraniteGuardian(config=config)
-
-        with pytest.raises(ModelAPIError, match="Connection refused"):
-            await guardian.wrap_run(mock_ctx, handler=mock_handler)
-
-        mock_handler.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_output_violation_from_handler_is_rejected(
         self,
-        mocker: MockerFixture,
         mock_ctx: RunContext,
         mock_handler: MockType,
     ) -> None:
         """Test that an _OutputGuardrailViolation raised during the run is rejected."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage()),
-        )
         mock_handler.side_effect = _OutputGuardrailViolation("Output blocked.")
 
         config = _make_config()
@@ -641,10 +487,6 @@ class TestGraniteGuardianWrapRun:
         mocker.patch(
             f"{_MODULE}.AsyncOgxClientHolder"
         ).return_value.get_client.return_value = mock_client
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage()),
-        )
         mock_handler.side_effect = _OutputGuardrailViolation("Output blocked.")
 
         config = _make_config()
@@ -661,15 +503,10 @@ class TestGraniteGuardianWrapRun:
     @pytest.mark.asyncio
     async def test_tool_violation_from_handler_is_rejected(
         self,
-        mocker: MockerFixture,
         mock_ctx: RunContext,
         mock_handler: MockType,
     ) -> None:
         """Test that a _ToolGuardrailViolation raised during the run is rejected."""
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage()),
-        )
         mock_handler.side_effect = _ToolGuardrailViolation("Tool output blocked.")
 
         config = _make_config()
@@ -698,10 +535,6 @@ class TestGraniteGuardianWrapRun:
         mocker.patch(
             f"{_MODULE}.AsyncOgxClientHolder"
         ).return_value.get_client.return_value = mock_client
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage()),
-        )
         mock_handler.side_effect = _ToolGuardrailViolation("Tool output blocked.")
 
         config = _make_config()
@@ -729,10 +562,6 @@ class TestGraniteGuardianWrapRun:
         history, so ``tool_calls``/``tool_results`` built from it still show
         what was actually called even though the answer text is replaced.
         """
-        mocker.patch(
-            f"{_MODULE}._run_risk_check",
-            return_value=(None, RequestUsage()),
-        )
         call = ToolCallPart(
             tool_name="descriptive_stats", args={}, tool_call_id="call_1"
         )
@@ -770,6 +599,304 @@ class TestGraniteGuardianWrapRun:
         ]
         assert tool_calls == [call]
         assert tool_returns == [return_part]
+
+
+class TestGraniteGuardianWrapModelRequest:
+    """Tests for GraniteGuardian.wrap_model_request (input guardrails)."""
+
+    @pytest.fixture(autouse=True)
+    def _mock_init(self, mocker: MockerFixture) -> None:
+        """Mock model creation and clear cache for all tests."""
+        GraniteGuardian._model_cache.clear()
+        mocker.patch(f"{_MODULE}.httpx.AsyncClient")
+        mocker.patch(f"{_MODULE}.AsyncOpenAI")
+        mocker.patch(f"{_MODULE}.OpenAIProvider")
+        mocker.patch(f"{_MODULE}.OpenAIChatModel")
+        mocker.patch(f"{_MODULE}.AsyncOgxClientHolder")
+
+    @pytest.fixture(name="mock_append_turn", autouse=True)
+    def mock_append_turn_fixture(self, mocker: MockerFixture) -> MockType:
+        """Mock the conversation-persistence call used on input-guardrail rejection."""
+        return mocker.patch(
+            f"{_MODULE}.append_turn_to_conversation", new_callable=mocker.AsyncMock
+        )
+
+    @pytest.fixture(name="mock_ctx")
+    def mock_ctx_fixture(self, mocker: MockerFixture) -> RunContext:
+        """Create a mock RunContext with a conversation ID."""
+        ctx = mocker.Mock(spec=RunContext)
+        ctx.prompt = "How do I create a pod?"
+        ctx.usage = RunUsage()
+        ctx.run_step = 1
+        ctx.model = TestModel(settings={"extra_body": {"conversation": "conv_test"}})
+        return ctx
+
+    @pytest.fixture(name="mock_request_context")
+    def mock_request_context_fixture(self, mocker: MockerFixture) -> MockType:
+        """Create a dummy ModelRequestContext passed through to the handler."""
+        return mocker.Mock()
+
+    @pytest.fixture(name="mock_handler")
+    def mock_handler_fixture(self, mocker: MockerFixture) -> MockType:
+        """Create a mock WrapModelRequestHandler."""
+        handler = mocker.AsyncMock()
+        handler.return_value = ModelResponse(parts=[TextPart(content="main answer")])
+        return handler
+
+    async def _wrap(
+        self,
+        guardian: GraniteGuardian,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> ModelResponse:
+        """Call wrap_model_request with the shared fixtures."""
+        return await guardian.wrap_model_request(
+            mock_ctx,
+            request_context=mock_request_context,
+            handler=mock_handler,
+        )
+
+    @pytest.mark.asyncio
+    async def test_safe_input_calls_handler(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that a safe input proceeds to the handler."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(None, RequestUsage(input_tokens=5, output_tokens=1)),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+        result = await self._wrap(
+            guardian, mock_ctx, mock_request_context, mock_handler
+        )
+
+        mock_handler.assert_awaited_once_with(mock_request_context)
+        assert result == mock_handler.return_value
+
+    @pytest.mark.asyncio
+    async def test_violation_raises_skip_model_request(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that a violation skips the main model with the refusal."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(
+                "Content blocked.",
+                RequestUsage(input_tokens=5, output_tokens=1),
+            ),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+
+        with pytest.raises(SkipModelRequest) as exc_info:
+            await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        mock_handler.assert_not_awaited()
+        assert exc_info.value.response.text == "Content blocked."
+
+    @pytest.mark.asyncio
+    async def test_violation_persists_turn_to_conversation(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+        mock_append_turn: MockType,
+    ) -> None:
+        """Test that a violation appends the turn to the conversation."""
+        mock_client = mocker.Mock()
+        mocker.patch(
+            f"{_MODULE}.AsyncOgxClientHolder"
+        ).return_value.get_client.return_value = mock_client
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(
+                "Content blocked.",
+                RequestUsage(input_tokens=5, output_tokens=1),
+            ),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+        with pytest.raises(SkipModelRequest):
+            await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        mock_append_turn.assert_awaited_once_with(
+            mock_client,
+            "conv_test",
+            "How do I create a pod?",
+            "Content blocked.",
+        )
+
+    @pytest.mark.asyncio
+    async def test_violation_skips_persistence_when_no_conversation_id(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+        mock_append_turn: MockType,
+    ) -> None:
+        """Test that persistence is skipped without a conversation ID."""
+        mock_ctx.model = TestModel(settings={})
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(
+                "Content blocked.",
+                RequestUsage(input_tokens=5, output_tokens=1),
+            ),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+        with pytest.raises(SkipModelRequest) as exc_info:
+            await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        mock_append_turn.assert_not_awaited()
+        assert exc_info.value.response.text == "Content blocked."
+
+    @pytest.mark.asyncio
+    async def test_safe_input_does_not_persist_turn(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+        mock_append_turn: MockType,
+    ) -> None:
+        """Test that a safe input does not touch the conversation."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(None, RequestUsage()),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+        await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        mock_append_turn.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_usage_is_not_accumulated(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that guardian token usage is not added to the run context."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            return_value=(None, RequestUsage(input_tokens=20, output_tokens=5)),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+        await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        assert mock_ctx.usage.input_tokens == 0
+        assert mock_ctx.usage.output_tokens == 0
+
+    @pytest.mark.asyncio
+    async def test_risk_check_failure_propagates(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that wrap_model_request does not swallow Guardian endpoint errors."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            side_effect=UnexpectedModelBehavior(
+                "No provider_details provided from granite guardian's response"
+            ),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+
+        with pytest.raises(UnexpectedModelBehavior, match="No provider_details"):
+            await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        mock_handler.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_guardian_unreachable_propagates(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that wrap_model_request does not swallow connection errors."""
+        mocker.patch(
+            f"{_MODULE}._run_risk_check",
+            side_effect=ModelAPIError("test", "Connection refused"),
+        )
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+
+        with pytest.raises(ModelAPIError, match="Connection refused"):
+            await self._wrap(guardian, mock_ctx, mock_request_context, mock_handler)
+
+        mock_handler.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_later_run_step_skips_input_check(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that tool-loop model steps do not re-check the user prompt."""
+        mock_run_risk_check = mocker.patch(f"{_MODULE}._run_risk_check")
+        mock_ctx.run_step = 2
+
+        config = _make_config()
+        guardian = GraniteGuardian(config=config)
+        result = await self._wrap(
+            guardian, mock_ctx, mock_request_context, mock_handler
+        )
+
+        mock_run_risk_check.assert_not_called()
+        mock_handler.assert_awaited_once_with(mock_request_context)
+        assert result == mock_handler.return_value
+
+    @pytest.mark.asyncio
+    async def test_no_input_guardrails_calls_handler(
+        self,
+        mocker: MockerFixture,
+        mock_ctx: RunContext,
+        mock_request_context: MockType,
+        mock_handler: MockType,
+    ) -> None:
+        """Test that wrap_model_request skips the check when no INPUT risks exist."""
+        mock_run_risk_check = mocker.patch(f"{_MODULE}._run_risk_check")
+
+        config = _make_config(risks=[_make_risk(points=["output"])])
+        guardian = GraniteGuardian(config=config)
+        result = await self._wrap(
+            guardian, mock_ctx, mock_request_context, mock_handler
+        )
+
+        mock_run_risk_check.assert_not_called()
+        mock_handler.assert_awaited_once_with(mock_request_context)
+        assert result == mock_handler.return_value
 
 
 class TestGraniteGuardianAfterToolExecute:
