@@ -72,6 +72,10 @@ Handler for REST API calls to list and retrieve available RAGs.
 
 Handler for REST API call to provide answer using Responses API (LCORE specification).
 
+## [responses_pai.py](responses_pai.py)
+
+PAI-backed Responses handler. Same public contract as ``responses.py``, not mounted.
+
 ## [rlsapi_v1.py](rlsapi_v1.py)
 
 Handler for RHEL Lightspeed rlsapi v1 REST API endpoints.

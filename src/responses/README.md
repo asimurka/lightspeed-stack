@@ -15,3 +15,9 @@ Map OpenResponses input onto a Pydantic AI user prompt.
 ## [projector/](projector/README.md)
 
 Project agent runs into OpenResponses stream events and response bodies.
+
+## [handler/](handler/README.md)
+
+PAI Responses adapter: map an OpenResponses request onto a per-request agent
+run and project ``run_stream_events`` into SSE or a buffered response body.
+Not mounted; see ``app.endpoints.responses_pai``.
