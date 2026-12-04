@@ -19,6 +19,7 @@ from agent.types.settings.model import AgentModelSettings
 from agent.types.settings.shield import ShieldSettings
 from agent.types.settings.skill import SkillSettings
 from agent.types.settings.step_persistence import StepPersistenceSettings
+from configuration import configuration
 from constants import OKP_RAG_ID
 from models.api.requests import QueryRequest
 from models.api.requests.responses import ResponsesRequest
@@ -41,7 +42,6 @@ from responses.models import (
 )
 
 _SETTINGS_MODULES = (
-    "agent.types.settings.agent",
     "agent.types.settings.compaction",
     "agent.types.settings.knowledge",
     "agent.types.settings.mcp",
@@ -91,14 +91,32 @@ def _install(
     mocker: MockerFixture,
     config: SimpleNamespace,
     prompt: str = "resolved prompt",
-) -> MockType:
-    """Patch settings configuration and system-prompt resolution."""
+) -> tuple[MockType, MockType]:
+    """Patch settings configuration, registry, and system-prompt resolution."""
     for module in _SETTINGS_MODULES:
         mocker.patch(f"{module}.configuration", config)
-    return mocker.patch(
+    registry = mocker.Mock()
+
+    def resolve_catalog_model_ids(
+        _model_type: str,
+        provider_id: str | None = None,
+        model_id: str | None = None,
+        _conversation_id: str | None = None,
+    ) -> tuple[str, str]:
+        if provider_id is not None and model_id is not None:
+            return provider_id, model_id
+        return (
+            config.inference.default_provider,
+            config.inference.default_model,
+        )
+
+    registry.resolve_catalog_model_ids.side_effect = resolve_catalog_model_ids
+    mocker.patch("agent.types.settings.agent.ProviderRegistry", return_value=registry)
+    prompt_mock = mocker.patch(
         "agent.types.settings.agent.get_system_prompt",
         return_value=prompt,
     )
+    return prompt_mock, registry
 
 
 def _responses(
@@ -131,7 +149,7 @@ def _request(mocker: MockerFixture) -> Request:
 
 def test_query_fields_select_the_agent(mocker: MockerFixture) -> None:
     """Query values override defaults and select shields and knowledge sources."""
-    prompt = _install(
+    prompt, registry = _install(
         mocker,
         _configuration(skills=SkillsConfiguration(paths=[Path("skills/one")])),
     )
@@ -147,6 +165,9 @@ def test_query_fields_select_the_agent(mocker: MockerFixture) -> None:
 
     settings = AgentSettings.from_query_request(_request(mocker), query, "token")
 
+    registry.resolve_catalog_model_ids.assert_called_once_with(
+        "llm", "watsonx", "granite"
+    )
     prompt.assert_called_once_with("Be brief")
     assert settings.provider == "watsonx"
     assert settings.model == "granite"
@@ -175,12 +196,13 @@ def test_query_fields_select_the_agent(mocker: MockerFixture) -> None:
 def test_omitted_query_fields_use_configuration_defaults(
     mocker: MockerFixture,
 ) -> None:
-    """Omitted provider, model, and id lists keep the configured defaults enabled."""
-    prompt = _install(mocker, _configuration(skills=None))
-    query = QueryRequest(query="What is Kubernetes?", provider="", model="")
+    """Omitted provider and model defer llm resolution to the registry."""
+    prompt, registry = _install(mocker, _configuration(skills=None))
+    query = QueryRequest(query="What is Kubernetes?")
 
     settings = AgentSettings.from_query_request(_request(mocker), query, "token")
 
+    registry.resolve_catalog_model_ids.assert_called_once_with("llm", None, None)
     prompt.assert_called_once_with(None)
     assert settings.provider == "openai"
     assert settings.model == "default-model"
@@ -222,7 +244,7 @@ def test_empty_selections_disable_optional_capabilities(
 
 def test_responses_fields_select_the_agent(mocker: MockerFixture) -> None:
     """Responses values select the model, shields, sources, and MCP servers."""
-    prompt = _install(
+    prompt, _registry = _install(
         mocker,
         _configuration(skills=SkillsConfiguration(paths=[Path("skills/one")])),
     )
@@ -244,7 +266,10 @@ def test_responses_fields_select_the_agent(mocker: MockerFixture) -> None:
     assert settings.provider == "watsonx"
     assert settings.model == "granite"
     assert settings.instructions == "resolved prompt"
-    assert settings.model_settings == AgentModelSettings()
+    assert settings.model_settings == AgentModelSettings(
+        max_tool_calls=configuration.inference.max_tool_calls,
+        max_infer_iters=configuration.inference.max_infer_iters,
+    )
     assert settings.compaction == CompactionSettings(
         provider="watsonx",
         model="granite",
@@ -269,7 +294,7 @@ def test_omitted_responses_fields_use_configuration_defaults(
     mocker: MockerFixture,
 ) -> None:
     """Omitted model, instructions, and tools keep the configured defaults."""
-    prompt = _install(mocker, _configuration(skills=None))
+    prompt, _registry = _install(mocker, _configuration(skills=None))
 
     settings = AgentSettings.from_responses_request(
         _request(mocker), _responses(), "token"
@@ -290,20 +315,20 @@ def test_omitted_responses_fields_use_configuration_defaults(
     assert settings.mcp_servers == []
 
 
-def test_responses_model_without_provider_uses_the_default_provider(
+def test_responses_explicit_model_resolves_llm(
     mocker: MockerFixture,
 ) -> None:
-    """A model id without a provider prefix keeps the configured provider."""
+    """An explicit ``provider/model`` id is used for registry resolution."""
     _install(mocker, _configuration(skills=None))
 
     settings = AgentSettings.from_responses_request(
-        _request(mocker), _responses(model="granite"), "token"
+        _request(mocker), _responses(model="watsonx/granite"), "token"
     )
 
-    assert settings.provider == "openai"
+    assert settings.provider == "watsonx"
     assert settings.model == "granite"
     assert settings.compaction == CompactionSettings(
-        provider="openai",
+        provider="watsonx",
         model="granite",
         enabled=True,
     )
@@ -358,4 +383,5 @@ def test_responses_generation_fields_become_model_settings(
         max_output_tokens=64,
         temperature=0.5,
         max_tool_calls=3,
+        max_infer_iters=configuration.inference.max_infer_iters,
     )
